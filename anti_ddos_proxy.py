@@ -8,16 +8,17 @@ Target:        Windows VPS, compiled via PyInstaller
 
 Protection layers (in order of evaluation):
   1. IP ban check (RAM / file / firewall)
-  2. Time-based reconnect throttle
-  3. Per-IP connection limit
-  4. State machine (NEW → WAIT_FIRST_PACKET → FORWARDING → CLOSED)
-  5. First-packet validation (size, timeout)
-  6. Lazy backend connection (only after valid first packet)
-  7. PPS limit (pre-forward and post-forward)
-  8. Packet size hard limits
-  9. Bandwidth limits (per-user, per-server)
- 10. Max data per connection
- 11. Login flood protection (global rate, per-IP rate, queue, burst detection)
+  2. Proxy/VPN blacklist check (auto-downloaded from ban_sock URLs)
+  3. Time-based reconnect throttle
+  4. Per-IP connection limit
+  5. State machine (NEW → WAIT_FIRST_PACKET → FORWARDING → CLOSED)
+  6. First-packet validation (size, timeout)
+  7. Lazy backend connection (only after valid first packet)
+  8. PPS limit (pre-forward and post-forward)
+  9. Packet size hard limits
+ 10. Bandwidth limits (per-user, per-server)
+ 11. Max data per connection
+ 12. Login flood protection (global rate, per-IP rate, queue, burst detection)
 
 All counters live in RAM. No file I/O or firewall calls on hot paths.
 """
@@ -30,6 +31,8 @@ import os
 import collections
 import importlib.util
 import ctypes
+import threading
+import urllib.request
 
 # ============================================================
 #  CONFIG LOADING
@@ -98,6 +101,59 @@ if _ban_str:
         if ip:
             BANNED_IPS.add(ip)
 
+# Proxy/VPN ban list (loaded from ban_sock URLs in background)
+BAN_SOCK_URLS   = CFG.get("ban_sock", [])
+BAN_UA_LIST     = CFG.get("ban_ua", [])
+PROXY_BAN_IPS   = set()   # populated by background thread
+_proxy_ban_lock = threading.Lock()
+_PROXY_FETCH_INTERVAL = 3600  # re-fetch every 1 hour
+
+# ============================================================
+#  PROXY BLACKLIST LOADER (background thread)
+# ============================================================
+
+def _fetch_proxy_list():
+    """Download proxy IPs from ban_sock URLs and populate PROXY_BAN_IPS."""
+    global PROXY_BAN_IPS
+    if not BAN_SOCK_URLS:
+        return
+    print(f"[ProxyBan] Starting download from {len(BAN_SOCK_URLS)} sources...")
+    new_ips = set()
+    ok = 0
+    for url in BAN_SOCK_URLS:
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "Mozilla/5.0"},
+                method="GET"
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                text = resp.read().decode("utf-8", errors="ignore")
+            for line in text.splitlines():
+                line = line.strip()
+                # Lines can be  ip:port  or  ip  format
+                if not line or line.startswith("#"):
+                    continue
+                ip_part = line.split(":")[0]
+                # Basic IPv4 validation
+                parts = ip_part.split(".")
+                if len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+                    new_ips.add(ip_part)
+            ok += 1
+        except Exception:
+            pass  # Silently skip unreachable sources
+    with _proxy_ban_lock:
+        PROXY_BAN_IPS = new_ips
+    print(f"[ProxyBan] Loaded {len(new_ips):,} proxy IPs from {ok}/{len(BAN_SOCK_URLS)} sources.")
+
+
+def _proxy_ban_thread():
+    """Background thread: fetch proxy list once, then refresh periodically."""
+    _fetch_proxy_list()
+    while True:
+        time.sleep(_PROXY_FETCH_INTERVAL)
+        _fetch_proxy_list()
+
 # ============================================================
 #  CONNECTION STATES
 # ============================================================
@@ -135,6 +191,7 @@ login_queue = collections.deque()             # pending (conn_id, data, enqueue_
 stats = {
     "accepted": 0,
     "rejected_ban": 0,
+    "rejected_proxy": 0,
     "rejected_throttle": 0,
     "rejected_maxconn": 0,
     "rejected_first_pkt": 0,
@@ -289,7 +346,7 @@ class AntiDDoSProxy:
 
         ip = addr[0]
 
-        # --- Layer 1: IP ban ---
+        # --- Layer 1: IP ban (static list + RAM block) ---
         if ip in BANNED_IPS or ip in ip_blocked_ram:
             unblock = ip_blocked_ram.get(ip, 0)
             if unblock and now > unblock:
@@ -298,6 +355,14 @@ class AntiDDoSProxy:
                 stats["rejected_ban"] += 1
                 self._close_sock_immediate(client_sock)
                 return
+
+        # --- Layer 1b: Proxy/VPN blacklist ---
+        if PROXY_BAN_IPS and ip in PROXY_BAN_IPS:
+            stats["rejected_proxy"] += 1
+            if VERBOSE:
+                print(f"[ProxyBan] Blocked proxy IP: {ip}")
+            self._close_sock_immediate(client_sock)
+            return
 
         # --- Layer 2: Attempt counter (block_on_count) ---
         cnt, first_t = ip_attempt_count.get(ip, (0, now))
@@ -721,13 +786,16 @@ class AntiDDoSProxy:
     def _print_stats(self, now):
         active = len([c for c in self.connections.values() if c.state != ST_CLOSED])
         blocked = len(ip_blocked_ram)
+        with _proxy_ban_lock:
+            proxy_list_size = len(PROXY_BAN_IPS)
         queue = len(login_queue)
         burst = "YES" if login_burst_until and now < login_burst_until else "no"
         fwd_mb = stats["forwarded_bytes"] / (1024 * 1024)
 
-        print(f"[STATS] active={active} blocked={blocked} "
+        print(f"[STATS] active={active} blocked={blocked} proxy_db={proxy_list_size:,} "
               f"accepted={stats['accepted']} "
               f"rej_ban={stats['rejected_ban']} "
+              f"rej_proxy={stats['rejected_proxy']} "
               f"rej_throttle={stats['rejected_throttle']} "
               f"rej_maxconn={stats['rejected_maxconn']} "
               f"rej_pkt={stats['rejected_first_pkt']} "
@@ -758,6 +826,15 @@ if __name__ == "__main__":
     setup_console()
     print(f"Anti-DDoS Proxy v3.0 starting...")
     print(f"Config loaded from: {os.path.join(_base, 'config.py')}")
+    print()
+
+    # Start proxy ban list downloader in background (daemon = auto-exit with main)
+    if BAN_SOCK_URLS:
+        t = threading.Thread(target=_proxy_ban_thread, daemon=True, name="ProxyBanLoader")
+        t.start()
+        print(f"[ProxyBan] Background loader started ({len(BAN_SOCK_URLS)} sources).")
+    else:
+        print("[ProxyBan] No ban_sock URLs configured. Proxy blocking disabled.")
     print()
 
     proxy = AntiDDoSProxy()
